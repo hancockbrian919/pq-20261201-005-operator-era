@@ -12,9 +12,13 @@ def normalized_comment(value):
 
 
 def purchase(desk, review, rule):
-    if review["delivery"] is None:
+    delivery_id = review["delivery"]
+    if delivery_id is None:
+        attribution = desk.row("SELECT delivery FROM period_attributions WHERE review=?", review["id"])
+        delivery_id = attribution["delivery"] if attribution else None
+    if delivery_id is None:
         return "missing"
-    item = desk.row("SELECT * FROM deliveries WHERE id=?", review["delivery"])
+    item = desk.row("SELECT * FROM deliveries WHERE id=?", delivery_id)
     if item is None or item["state"] != "confirmed":
         return "unconfirmed"
     if (item["shop"], item["customer"], item["service"]) != (review["shop"], review["customer"], review["service"]):
@@ -27,9 +31,10 @@ def purchase(desk, review, rule):
 def _related(desk, review, rule, at):
     width = rule["cohort_window"]
     rows = desk.rows("""
-        SELECT * FROM reviews WHERE shop=? AND observed>=? AND observed<=? AND recorded<=?
+        SELECT * FROM reviews WHERE shop=? AND period IS ? AND observed>=? AND observed<=? AND recorded<=?
         ORDER BY observed,id
-        """, review["shop"], review["observed"] - width + 1, review["observed"] + width - 1, at)
+        """, review["shop"], review["period"], review["observed"] - width + 1,
+             review["observed"] + width - 1, at)
     target = normalized_comment(review["comment"])
     return [item["id"] for item in rows
             if item["id"] != review["id"] and normalized_comment(item["comment"]) == target]
@@ -71,6 +76,10 @@ def latest(desk, review):
 def _load(desk, actor, id_value):
     row = desk.find("SELECT * FROM reviews WHERE id=?", (key(id_value, "评价"),), "评价")
     actor.scope(row["shop"])
+    if actor.role == "seller":
+        from . import periods
+        require(row["period"] in periods.seller_periods(desk, actor, row["shop"]),
+                "permissions", "该评价不属于本经办组织的经营期")
     return row
 
 

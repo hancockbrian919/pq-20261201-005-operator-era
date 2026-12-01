@@ -1,7 +1,7 @@
-"""独立核查对评分排除的申诉并更正实际贡献。"""
+"""独立核查对评分排除的申诉并更正实际贡献，旧经营期案件可继续办理。"""
 import json
 
-from . import assess, cases, effects, rules
+from . import assess, cases, effects, periods, rules
 from .contract import choice, encode, fields, fingerprint, key, number, require, sha, text
 
 
@@ -18,7 +18,7 @@ def submit(desk, actor, at, body):
     if existing:
         require((existing["case_id"], existing["review"], existing["opened_by"], existing["reason"]) ==
                 (case["id"], review["id"], actor.id, reason), "conflict", "申诉编号已绑定其他来件")
-        return {"id": id_value, "state": existing["state"], "replayed": True}
+        return {"id": id_value, "state": existing["state"], "period": case["period"], "replayed": True}
     rule = rules.at_revision(desk, case["policy"])
     deadline = source["decided"] + rule["appeal_window"]
     require(source["decided"] <= at < deadline, "time", "申诉不在原裁决的可办理期限")
@@ -28,8 +28,9 @@ def submit(desk, actor, at, body):
         INSERT INTO appeals(id,case_id,review,opened_by,opened,reason,state)
         VALUES (?,?,?,?,?,?,'pending')
     """, id_value, case["id"], review["id"], actor.id, at, reason)
-    desk.event(actor, at, "submit-appeal", id_value, shop=case["shop"], case=case["id"])
-    return {"id": id_value, "state": "pending", "deadline": deadline, "replayed": False}
+    desk.event(actor, at, "submit-appeal", id_value, shop=case["shop"], case=case["id"], period=case["period"])
+    return {"id": id_value, "state": "pending", "period": case["period"],
+            "deadline": deadline, "replayed": False}
 
 
 def _load(desk, actor, id_value):
@@ -43,7 +44,7 @@ def decide(desk, actor, at, body):
     source = desk.find("SELECT * FROM case_rulings WHERE case_id=?", (case["id"],), "原裁决")
     for id_value in (case["opened_by"], source["decided_by"], appeal["opened_by"]):
         actor.independent(desk.member(id_value)["organization"])
-    actor.independent(desk.shop(case["shop"])["organization"])
+    periods.require_period_independent(desk, actor, case["shop"], case["period"])
     require(sha(body["original"], "原裁决摘要") == source["digest"], "integrity", "申诉未引用实际原裁决")
     action = choice(body["action"], ("reinstate", "uphold"), "申诉决定")
     basis = text(body["basis"], "复核依据")
@@ -72,7 +73,7 @@ def show(desk, actor, _at, body):
     if actor.role == "seller":
         require(row["opened_by"] == actor.id, "permissions", "仅提供自己登记的申诉")
     keys = ("id", "case_id", "review", "opened", "state", "decision", "decided")
-    result = {"shop": case["shop"], **{k: row[k] for k in keys}}
+    result = {"shop": case["shop"], "period": case["period"], **{k: row[k] for k in keys}}
     if actor.role != "seller":
         result.update(reason=row["reason"], basis=row["basis"])
     return result
@@ -87,7 +88,7 @@ def page(desk, actor, _at, body):
     after = key(body["after"], "申诉游标") if "after" in body else ""
     owner = actor.id if actor.role == "seller" else None
     rows = desk.rows("""
-        SELECT a.id,a.case_id,a.review,a.opened,a.state,a.decision,a.decided
+        SELECT a.id,a.case_id,a.review,c.period,a.opened,a.state,a.decision,a.decided
         FROM appeals a JOIN cases c ON c.id=a.case_id
         WHERE c.shop=? AND a.id>? AND (? IS NULL OR a.state=?) AND (? IS NULL OR a.opened_by=?)
         ORDER BY a.id LIMIT ?

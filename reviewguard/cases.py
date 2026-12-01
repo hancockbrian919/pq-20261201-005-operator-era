@@ -1,13 +1,16 @@
-"""从检测线索、安全核查及申诉形成有边界的裁决。"""
+"""从检测线索、安全核查及申诉形成有边界、可分经营期续办的裁决。"""
 import json
 
-from . import assess, effects, evidence, rules
+from . import assess, effects, evidence, periods, rules
 from .contract import array, choice, encode, fields, fingerprint, key, keys, number, require, sha, text
 
 
 def load(desk, actor, id_value):
     record = desk.find("SELECT * FROM cases WHERE id=?", (key(id_value, "案件"),), "案件")
     actor.scope(record["shop"])
+    if actor.role == "seller":
+        require(record["period"] in periods.seller_periods(desk, actor, record["shop"]),
+                "permissions", "该案件属于其他经营期")
     return record
 
 
@@ -16,15 +19,19 @@ def open_case(desk, actor, at, body):
     id_value = key(body["id"], "案件")
     merchant = desk.shop(body["shop"])
     actor.scope(merchant["id"])
-    actor.independent(merchant["organization"])
+    periods.require_shop_independent(desk, actor, merchant["id"])
     rule = rules.latest(desk, at)
     proposed = keys(body["reviews"], "复核评价", 1, rule["max_case_reviews"])
     purpose = text(body["purpose"], "立案缘由")
     require(not desk.scalar("SELECT 1 FROM cases WHERE id=?", id_value), "conflict", "案件编号已使用")
     captured = []
+    period = None
     for review_id in proposed:
         review = assess._load(desk, actor, review_id)
         require(review["shop"] == merchant["id"], "scope", "同案评价须属同一商家")
+        require(review["period"] is not None, "integrity", "评价缺少经营期归属")
+        require(period in (None, review["period"]), "scope", "同案评价须属同一经营期，旧期案件应单独续办")
+        period = review["period"]
         require(at >= review["recorded"], "time", "案件不能早于证据")
         require(not desk.scalar("""
             SELECT 1 FROM case_reviews r JOIN cases c ON c.id=r.case_id
@@ -37,12 +44,12 @@ def open_case(desk, actor, at, body):
         item = assess.save(desk, review, rule, at)
         require(json.loads(item["evidence"])["requires_review"], "decision", "缺少可复核的异常或消费依据")
         captured.append({"review": review_id, "assessment": item["id"], "digest": item["digest"]})
-    desk.change("INSERT INTO cases VALUES (?,?,?,?,?,'open',?,NULL)",
-                id_value, merchant["id"], at, actor.id, purpose, rule["revision"])
+    desk.change("INSERT INTO cases VALUES (?,?,?,?,?,'open',?,NULL,?)",
+                id_value, merchant["id"], at, actor.id, purpose, rule["revision"], period)
     for item in captured:
         desk.change("INSERT INTO case_reviews VALUES (?,?,?,NULL)", id_value, item["review"], item["assessment"])
-    desk.event(actor, at, "open-case", id_value, shop=merchant["id"], count=len(captured))
-    return {"id": id_value, "state": "open", "evidence": captured}
+    desk.event(actor, at, "open-case", id_value, shop=merchant["id"], period=period, count=len(captured))
+    return {"id": id_value, "state": "open", "period": period, "evidence": captured}
 
 
 def _required_evidence(desk, case):
@@ -56,7 +63,7 @@ def _required_evidence(desk, case):
 def _judge(desk, actor, case):
     opener = desk.member(case["opened_by"])
     actor.independent(opener["organization"])
-    actor.independent(desk.shop(case["shop"])["organization"])
+    periods.require_period_independent(desk, actor, case["shop"], case["period"])
 
 
 def _normalized_decisions(body):
@@ -118,7 +125,7 @@ def refresh(desk, actor, at, body):
     fields(body, ("id", "previous"))
     case = load(desk, actor, body["id"])
     require(case["status"] == "open" and at >= case["opened"], "state", "案件不可更新")
-    actor.independent(desk.shop(case["shop"])["organization"])
+    periods.require_period_independent(desk, actor, case["shop"], case["period"])
     snapshot = _required_evidence(desk, case["id"])
     require(sha(body["previous"], "案件证据摘要") == fingerprint(snapshot), "conflict", "案件依据已由其他人更新")
     current_rule = rules.latest(desk, at)
@@ -136,7 +143,7 @@ def refresh(desk, actor, at, body):
 def dismiss(desk, actor, at, body):
     fields(body, ("id", "reason"))
     case = load(desk, actor, body["id"])
-    actor.independent(desk.shop(case["shop"])["organization"])
+    periods.require_period_independent(desk, actor, case["shop"], case["period"])
     reason = text(body["reason"], "撤案依据")
     require(case["status"] == "open" and at >= case["opened"], "state", "案件已经收口")
     desk.change("UPDATE cases SET status='dismissed',closed=? WHERE id=?", at, case["id"])
@@ -153,7 +160,7 @@ def show(desk, actor, _at, body):
         {"review": row["review"], "disposition": row["disposition"]}
         for row in desk.rows("SELECT review,disposition FROM case_reviews WHERE case_id=? ORDER BY review", case["id"])
     ]
-    result = {key: case[key] for key in ("id", "status", "shop", "opened", "closed", "policy")}
+    result = {key: case[key] for key in ("id", "status", "shop", "period", "opened", "closed", "policy")}
     if actor.role != "seller":
         result.update(purpose=case["purpose"], evidence=evidence, digest=fingerprint(evidence))
     if ruling:
@@ -170,7 +177,7 @@ def queue(desk, actor, _at, body):
     after = key(body["after"], "游标") if "after" in body else ""
     size = number(body.get("limit", 30), "页长", 1, 100)
     records = desk.rows("""
-        SELECT c.id,c.shop,c.status,c.opened,c.closed,c.policy,COUNT(r.review) AS review_count
+        SELECT c.id,c.shop,c.period,c.status,c.opened,c.closed,c.policy,COUNT(r.review) AS review_count
         FROM cases c JOIN case_reviews r ON r.case_id=c.id
         WHERE c.shop=? AND c.id>? AND (? IS NULL OR c.status=?)
         GROUP BY c.id ORDER BY c.id LIMIT ?

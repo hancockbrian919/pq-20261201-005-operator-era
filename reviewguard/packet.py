@@ -7,7 +7,7 @@ from .contract import array, choice, fields, fingerprint, key, number, require, 
 
 def _case_header(case, ruling):
     return {
-        "id": case["id"], "shop": case["shop"], "policy": case["policy"],
+        "id": case["id"], "shop": case["shop"], "period": case["period"], "policy": case["policy"],
         "opened": case["opened"], "closed": case["closed"], "opened_by": case["opened_by"],
         "decided_by": ruling["decided_by"], "ruling_digest": ruling["digest"],
     }
@@ -46,26 +46,26 @@ def _findings(desk, case, ruling):
     return results
 
 
-def _publications(desk, shop, answers, limit):
+def _publications(desk, shop, period, answers, limit):
     ids = [item["review"] for item in answers]
     marks = ",".join("?" for _ in ids)
     rows = desk.rows(f"""
-        SELECT id,cursor,digest,recorded FROM releases WHERE shop=? AND cursor>=(
-            SELECT MIN(seq) FROM score_events WHERE shop=? AND review IN ({marks})
+        SELECT id,cursor,digest,recorded FROM releases WHERE shop=? AND period=? AND cursor>=(
+            SELECT MIN(seq) FROM score_events WHERE shop=? AND period=? AND review IN ({marks})
         ) ORDER BY cursor DESC LIMIT ?
-    """, shop, shop, *ids, limit)
+    """, shop, period, shop, period, *ids, limit)
     results = []
     for row in reversed(rows):
-        published = effects.projection(desk, shop, row["cursor"])
+        published = effects.projection(desk, shop, period, row["cursor"])
         linked = desk.rows(f"""
             SELECT review,SUM(after_weight-before_weight) AS weight,MAX(version) AS version,
                    MAX(seq) AS through
-            FROM score_events WHERE shop=? AND seq<=? AND review IN ({marks})
+            FROM score_events WHERE shop=? AND period=? AND seq<=? AND review IN ({marks})
             GROUP BY review ORDER BY review
-        """, shop, row["cursor"], *ids)
+        """, shop, period, row["cursor"], *ids)
         results.append({
             "id": row["id"], "cursor": row["cursor"], "digest": row["digest"], "recorded": row["recorded"],
-            "score": published, "related_impact": linked,
+            "period": period, "score": published, "related_impact": linked,
         })
     return results
 
@@ -79,18 +79,18 @@ def export(desk, actor, at, body):
     require(findings, "integrity", "裁决没有对应评价")
     limit = number(body.get("publications", 10), "可追溯发布数", 0, 50)
     report = {
-        "format": 1, "case": _case_header(case, ruling), "created": at, "findings": findings,
-        "publications": _publications(desk, case["shop"], findings, limit),
+        "format": 2, "case": _case_header(case, ruling), "created": at, "findings": findings,
+        "publications": _publications(desk, case["shop"], case["period"], findings, limit),
     }
     stamp = fingerprint(report)
-    verify({"packet": report, "expected": stamp, "shop": case["shop"]})
+    verify({"packet": report, "expected": stamp, "shop": case["shop"], "period": case["period"]})
     return {"packet": report, "digest": stamp}
 
 
 def _validate_case(specimen):
-    case = fields(specimen["case"], ("id", "shop", "policy", "opened", "closed",
+    case = fields(specimen["case"], ("id", "shop", "period", "policy", "opened", "closed",
                                     "opened_by", "decided_by", "ruling_digest"))
-    for field in ("id", "shop", "opened_by", "decided_by"):
+    for field in ("id", "shop", "period", "opened_by", "decided_by"):
         key(case[field], field)
     number(case["policy"], "规则版次", 1)
     opened = number(case["opened"], "立案时刻")
@@ -159,8 +159,9 @@ def _validate_finding(item, case):
 def _validate_publications(specimen, stars):
     last = 0
     for item in array(specimen["publications"], "历史发布", 0, 50):
-        fields(item, ("id", "cursor", "digest", "recorded", "score", "related_impact"))
+        fields(item, ("id", "cursor", "digest", "recorded", "period", "score", "related_impact"))
         key(item["id"], "发布")
+        key(item["period"], "经营期")
         last = number(item["cursor"], "有序评分游标", last+1)
         sha(item["digest"], "历史发布摘要")
         number(item["recorded"], "发布时刻", upper=specimen["created"])
@@ -184,14 +185,16 @@ def _validate_publications(specimen, stars):
 
 
 def verify(body):
-    fields(body, ("packet", "expected"), ("shop",))
+    fields(body, ("packet", "expected"), ("shop", "period"))
     data = fields(body["packet"], ("format", "case", "created", "findings", "publications"))
-    number(data["format"], "材料格式", 1, 1)
+    number(data["format"], "材料格式", 2, 2)
     case = _validate_case(data)
     expected = sha(body["expected"], "独立存放的材料摘要")
     require(fingerprint(data) == expected, "integrity", "材料摘要与原承诺不符")
     if "shop" in body:
         require(key(body["shop"], "预期商家") == case["shop"], "scope", "材料属于不同商家")
+    if "period" in body:
+        require(key(body["period"], "预期经营期") == case["period"], "scope", "材料属于不同经营期")
     stars = {}
     for item in array(data["findings"], "案件事实", 1, 500):
         review, rating = _validate_finding(item, case)
@@ -211,7 +214,7 @@ def history(desk, actor, _at, body):
         SELECT e.* FROM score_events e JOIN case_reviews r ON r.review=e.review
         WHERE r.case_id=? AND e.seq>? ORDER BY e.seq LIMIT ?
     """, case["id"], start, size+1)
-    latest = desk.scalar("SELECT MAX(cursor) FROM releases WHERE shop=?", case["shop"]) or 0
+    latest = desk.scalar("SELECT MAX(cursor) FROM releases WHERE shop=? AND period=?", case["shop"], case["period"]) or 0
     results = []
     for row in found[:size]:
         results.append({
@@ -219,5 +222,5 @@ def history(desk, actor, _at, body):
             "at": row["recorded"], "seq": row["seq"], "reason": row["reason"],
             "after_ruling": row["recorded"] >= case["closed"], "published": row["seq"] <= latest,
         })
-    return {"case": case["id"], "ruling_at": case["closed"], "items": results,
+    return {"case": case["id"], "period": case["period"], "ruling_at": case["closed"], "items": results,
             "next": results[-1]["seq"] if len(found)>size else None}

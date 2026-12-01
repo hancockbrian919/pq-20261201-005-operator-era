@@ -2,7 +2,7 @@
 import json
 from collections import defaultdict
 
-from . import effects, publication
+from . import effects, periods, publication
 from .contract import array, fields, fingerprint, key, number, require, sha
 
 
@@ -59,11 +59,17 @@ def _effects(desk, shop):
     for event in desk.rows("SELECT * FROM score_events WHERE shop=? ORDER BY seq", shop):
         histories[event["review"]].append(event)
     subjects = desk.rows("""
-        SELECT r.id,r.stars,r.fingerprint,e.version,e.weight,e.reason,e.changed,e.policy
+        SELECT r.id,r.stars,r.fingerprint,r.period,r.period_state,
+               e.version,e.weight,e.reason,e.changed,e.policy
         FROM reviews r LEFT JOIN effects e ON e.review=r.id WHERE r.shop=? ORDER BY r.id
     """, shop)
     issues = []
     for row in subjects:
+        if row["period"] is None:
+            if row["version"] is not None or histories.get(row["id"]):
+                issues.append({"kind": "deferred-attribution", "review": row["id"]})
+            histories.pop(row["id"], None)
+            continue
         weight = 0
         version = 0
         time = 0
@@ -72,7 +78,7 @@ def _effects(desk, shop):
         for event in histories.pop(row["id"], []):
             valid = (event["before_weight"] == weight and event["stars"] == row["stars"]
                      and event["version"] == version+1 and 0 <= event["after_weight"] <= 100
-                     and event["recorded"] >= time)
+                     and event["recorded"] >= time and event["period"] == row["period"])
             if not valid:
                 issues.append({"kind": "score-event", "review": row["id"], "seq": event["seq"]})
             weight, version, time, reason = event["after_weight"], event["version"], event["recorded"], event["reason"]
@@ -80,52 +86,69 @@ def _effects(desk, shop):
         if not version or (version, weight, time, reason, policy) != (row["version"], row["weight"], row["changed"], row["reason"], row["policy"]):
             issues.append({"kind": "score-effect", "review": row["id"]})
     issues.extend({"kind": "wrong-event-scope", "review": key} for key in sorted(histories))
-    return issues, len(subjects)
+    deferred = desk.scalar("SELECT COUNT(*) FROM reviews WHERE shop=? AND period_state='deferred'", shop)
+    return issues, len(subjects), deferred
 
 
 def _publications(desk, shop):
-    prior = None
-    time = 0
+    time = defaultdict(int)
+    prior = {}
     issues = []
-    rows = desk.rows("SELECT * FROM releases WHERE shop=? ORDER BY cursor", shop)
+    rows = desk.rows("SELECT * FROM releases WHERE shop=? ORDER BY period,cursor", shop)
     for row in rows:
         try:
             data = json.loads(row["body"])
             artifact = {"publication": data, "digest": row["digest"]}
-            publication.verify({"envelope": artifact, "expected": row["digest"], "shop": shop})
-            require(data["previous"] == row["prior"] == prior and data["cursor"] == row["cursor"]
-                    and data["recorded"] == row["recorded"] >= time and data["id"] == row["id"],
+            publication.verify({"envelope": artifact, "expected": row["digest"], "shop": shop,
+                                "period": row["period"]})
+            require(data["previous"] == row["prior"] == prior.get(row["period"])
+                    and data["cursor"] == row["cursor"] and data["period"] == row["period"]
+                    and data["recorded"] == row["recorded"] >= time[row["period"]]
+                    and data["id"] == row["id"],
                     "integrity", "发布件前序或索引不匹配")
-            require(data["score"] == effects.projection(desk, shop, row["cursor"]),
+            require(data["score"] == effects.projection(desk, shop, row["period"], row["cursor"]),
                     "integrity", "原评分游标不能复算发布件")
         except ValueError:
             issues.append({"kind": "publication", "release": row["id"]})
-        prior = row["digest"]
-        time = row["recorded"]
+        prior[row["period"]] = row["digest"]
+        time[row["period"]] = row["recorded"]
     return issues, len(rows)
 
 
 def verify_shop(desk, actor, _at, body):
-    fields(body, ("shop",))
+    fields(body, ("shop",), ("period",))
     shop = desk.shop(body["shop"])["id"]
     actor.scope(shop)
-    effects_issues, review_count = _effects(desk, shop)
+    period = None
+    if "period" in body:
+        period = periods.find(desk, body["period"])["id"]
+        require(periods.find(desk, period)["shop"] == shop, "scope", "经营期不属于本商家")
+    effects_issues, review_count, deferred = _effects(desk, shop)
     release_issues, release_count = _publications(desk, shop)
     integrity = desk.scalar("PRAGMA quick_check")
     links = len(desk.rows("PRAGMA foreign_key_check"))
-    return {
-        "shop": shop, "valid": integrity == "ok" and not links and not effects_issues and not release_issues,
+    result = {
+        "shop": shop, "period": period,
+        "valid": integrity == "ok" and not links and not effects_issues and not release_issues,
         "review_count": review_count, "release_count": release_count,
+        "deferred_reviews": deferred,
         "storage": integrity, "foreign_key_errors": links,
         "issues": effects_issues + release_issues,
         "journal": _journal(desk) if actor.shop is None else None,
     }
+    if period:
+        result["period_reviews"] = desk.scalar("SELECT COUNT(*) FROM reviews WHERE shop=? AND period=?", shop, period)
+        result["period_events"] = desk.scalar("SELECT COUNT(*) FROM score_events WHERE shop=? AND period=?", shop, period)
+    return result
 
 
 def review_basis(desk, actor, _at, body):
     fields(body, ("review",))
     review = desk.find("SELECT * FROM reviews WHERE id=?", (key(body["review"], "评价"),), "评价")
     actor.scope(review["shop"])
+    if actor.role == "seller":
+        require(review["period"] in periods.seller_periods(desk, actor, review["shop"]),
+                "permissions", "该评价不属于本经办组织的经营期")
     payload = {key: review[key] for key in ("id","shop","delivery","customer","service","stars","comment","observed")}
     require(fingerprint(payload) == review["fingerprint"], "integrity", "原始来件摘要和存档不匹配")
     scans = desk.rows("SELECT * FROM assessments WHERE review=? ORDER BY id", review["id"])
@@ -138,5 +161,5 @@ def review_basis(desk, actor, _at, body):
         JOIN case_rulings c ON c.case_id=r.case_id WHERE r.review=? ORDER BY c.decided
     """, review["id"])
     appeals = desk.rows("SELECT id,case_id,state,decision FROM appeals WHERE review=? ORDER BY id", review["id"])
-    return {"review": review["id"], "digest": review["fingerprint"],
+    return {"review": review["id"], "period": review["period"], "digest": review["fingerprint"],
             "assessment_digests": [row["digest"] for row in scans], "rulings": decisions, "appeals": appeals}

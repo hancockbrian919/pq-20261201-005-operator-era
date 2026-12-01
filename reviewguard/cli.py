@@ -6,12 +6,13 @@ import sys
 import time
 from pathlib import Path
 
-from . import appeals, assess, audit, cases, evidence, feeds, intake, notices, packet, publication, reconcile, regression, report, reweight, rules
+from . import appeals, assess, audit, cases, evidence, feeds, intake, notices, packet, periods, publication, reconcile, regression, report, reweight, rules
 from .contract import Rejected, encode, number, read, require
 from .ledger import Desk, ROLES, add_member, add_shop, disable_member
 
 
 MUTATIONS = {
+    "handover-shop": ({"admin", "auditor"}, periods.handover),
     "register-stream": ({"admin"}, feeds.register),
     "close-stream": ({"admin"}, feeds.close),
     "rotate-stream": ({"admin"}, feeds.rotate),
@@ -27,6 +28,7 @@ MUTATIONS = {
     "install-policy": ({"admin"}, rules.install),
     "register-delivery": ({"intake"}, intake.delivery),
     "correct-delivery": ({"intake"}, intake.correct_delivery),
+    "attribute-review": ({"intake"}, intake.attribute_review),
     "receive-review": ({"intake"}, intake.receive),
     "receive-batch": ({"intake"}, intake.receive_batch),
     "rescan": ({"investigator"}, assess.rescan),
@@ -43,6 +45,7 @@ MUTATIONS = {
 ALL = set(ROLES)
 PRIVATE = ALL - {"seller"}
 READS = {
+    "shop-periods": (ALL, periods.show),
     "source-stream": ({"admin", "intake", "auditor"}, feeds.show),
     "verify-source": ({"admin", "auditor"}, feeds.verify),
     "preview-reweight": ({"investigator", "auditor"}, reweight.preview),

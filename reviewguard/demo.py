@@ -5,7 +5,7 @@ from pathlib import Path
 from . import publication, rules
 from .audit import verify_segment
 from .cli import operate
-from .contract import encode, require
+from .contract import Rejected, encode, require
 from .ledger import Desk
 
 
@@ -21,6 +21,7 @@ def bootstrap(root, at):
         for id_value, organization, role, shop in (
             ("order-feed", "fulfillment", "intake", None),
             ("review-feed", "community", "intake", None),
+            ("legacy-feed", "legacy-records", "intake", None),
             ("source-check", "source-verification", "intake", None),
             ("investigator", "intake-audit", "investigator", None),
             ("judge", "review-board", "adjudicator", None),
@@ -110,8 +111,102 @@ def exercise(root):
         end = verify_segment(journal["segment"])
         audit = run("auditor", "verify-shop", {"shop":"tea"})
         require(audit["valid"] and audit["journal"] == end, "demo", "历史账或审计链未通过独立核验")
-        return {"before": initial["counted_reviews"], "after_exclusion": interim["counted_reviews"],
-                "after_appeal": final["counted_reviews"], "publication": last["digest"], "audited": end["seq"]}
+        old_cursor = final["cursor"]
+        # 交接前立案、交接后才到齐证据的案件仍由有权主体续办
+        time += 20
+        legacy_review = run("review-feed", "receive-review", {
+            "id": "review-legacy", "shop": "tea", "customer": "viewer-legacy", "service": "drink",
+            "stars": 2, "comment": "交接前立案的旧期来件", "observed": time,
+        })
+        legacy_case = run("investigator", "open-case", {
+            "id": "legacy-case", "shop": "tea", "reviews": [legacy_review["id"]],
+            "purpose": "交接前遗留的来件复核",
+        })
+        time += 5
+        handover_at = time
+        handed = run("auditor", "handover-shop", {
+            "id": "tea-second", "shop": "tea", "operator": "merchant-c",
+            "effective": handover_at, "basis": "同址独立交接协议与现场确认",
+        })
+        require(handed["starts"] == handover_at, "demo", "交接边界未按独立确认落实")
+        run("admin", "add-member", {
+            "id": "seller-new", "organization": "merchant-c", "role": "seller", "shop": "tea",
+        })
+        blank = run("auditor", "score", {"shop": "tea"})
+        require(blank["period"] == handed["id"] and blank["counted_reviews"] == 0,
+                "demo", "新经营期不应继承旧期评分")
+        require(run("seller-new", "score", {"shop": "tea"})["counted_reviews"] == 0,
+                "demo", "新店主只应看到本经营期的评分")
+        try:
+            run("seller-new", "case", {"id": legacy_case["id"]})
+            raise AssertionError("新店主不应读取旧经营期案件")
+        except Rejected:
+            pass
+        # 交接前消费、交接后才到的旧评价：凭消费凭据仍归旧经营期
+        run("legacy-feed", "register-delivery", {
+            "id": "purchase-late", "shop": "tea", "customer": "viewer-late",
+            "service": "drink", "completed": handover_at - 30,
+        })
+        time += 5
+        late = run("legacy-feed", "receive-review", {
+            "id": "review-late", "shop": "tea", "customer": "viewer-late", "service": "drink",
+            "stars": 5, "comment": "迟到提交的旧期合成消费", "observed": time,
+            "delivery": "purchase-late",
+        })
+        require(late["period"] == "p1-tea", "demo", "迟来旧评价应仍归旧经营期")
+        require(run("auditor", "score", {"shop": "tea"})["counted_reviews"] == 0,
+                "demo", "迟来旧评价不应改变新经营者当前评分")
+        require(run("auditor", "score", {"shop": "tea", "period": "p1-tea"})["counted_reviews"] == 5,
+                "demo", "旧经营期证据没有计入历史评分")
+        # 无法确证归属的迟到来件暂缓，确认后只计入旧期贡献
+        unclear = run("review-feed", "receive-review", {
+            "id": "review-unclear", "shop": "tea", "customer": "viewer-unclear", "service": "drink",
+            "stars": 4, "comment": "无独立凭据的迟到来件", "observed": time,
+        })
+        require(unclear["deferred"], "demo", "无法确证归属的来件不应直接计分")
+        run("order-feed", "register-delivery", {
+            "id": "purchase-unclear", "shop": "tea", "customer": "viewer-unclear",
+            "service": "drink", "completed": handover_at - 500,
+        })
+        confirmed = run("order-feed", "attribute-review", {
+            "id": "confirm-unclear", "review": "review-unclear", "delivery": "purchase-unclear",
+            "period": "p1-tea", "basis": "独立渠道核实交接前的消费凭据",
+        })
+        require(confirmed["period"] == "p1-tea", "demo", "确认归属后应计入旧经营期")
+        require(run("auditor", "score", {"shop": "tea"})["counted_reviews"] == 0,
+                "demo", "确认归属的旧期来件不应计入新期")
+        # 交接前立案、交接后必须具备独立证据才能排除的旧案仍由有权主体续办
+        time += 5
+        legacy_proof = run("source-check", "submit-evidence", {
+            "id": "legacy-proof", "case": legacy_case["id"], "review": legacy_review["id"],
+            "review_digest": legacy_review["fingerprint"], "kind": "source-disavowed",
+            "observed": time, "note": "交接后独立核验旧期来件来源",
+        })
+        legacy_ruling = run("judge", "rule-case", {
+            "id": "legacy-case",
+            "decisions": [{"review": legacy_review["id"], "evidence": legacy_case["evidence"][0]["digest"],
+                           "action": "exclude", "basis": "verified-ineligible",
+                           "source": legacy_proof["digest"], "note": "独立来源核验排除"}],
+        })
+        require(run("auditor", "score", {"shop": "tea"})["counted_reviews"] == 0,
+                "demo", "旧期案件续办不应改变新期评分")
+        require(run("auditor", "score", {"shop": "tea", "period": "p1-tea"})["counted_reviews"] == 5,
+                "demo", "旧期案件续办应只影响旧期")
+        # 历史公开查询按经营期区分，旧发布件仍可独立验真
+        legacy_page = run("auditor", "score-history", {"shop": "tea", "period": "p1-tea"})
+        initial_period = run("auditor", "export-score", {"id": "initial"})["publication"]["period"]
+        require(initial_period == "p1-tea", "demo", "旧发布件应保留原经营期")
+        require(any(row["id"] == "after-appeal" for row in legacy_page["items"]),
+                "demo", "旧期发布历史不完整")
+        require(run("auditor", "score-history", {"shop": "tea", "period": handed["id"]})["items"] == [],
+                "demo", "新经营期不应有旧发布件")
+        return {
+            "before": initial["counted_reviews"], "after_exclusion": interim["counted_reviews"],
+            "after_appeal": final["counted_reviews"], "publication": last["digest"],
+            "old_publication": middle["digest"], "handover": handed["id"], "audited": end["seq"],
+            "handover_at": handover_at, "old_cursor": old_cursor,
+            "current_period": blank["period"], "old_period_reviews": 5,
+        }
 
 
 def main():

@@ -1,31 +1,42 @@
 """复核规则调整的评分影响，在证据未变化时按核准范围落实。"""
 import json
 
-from . import assess, effects, publication, rules
+from . import assess, effects, periods, publication, rules
 from .contract import encode, fields, fingerprint, key, keys, number, require, sha
 
 
 def _shop(desk, actor, raw):
     shop = desk.shop(raw)
     actor.scope(shop["id"])
-    actor.independent(shop["organization"])
+    periods.require_shop_independent(desk, actor, shop["id"])
     return shop["id"]
 
 
-def _select(desk, actor, shop, explicit, at):
+def _scope(desk, shop, body):
+    """重核范围限定在一个经营期内，避免旧期变更渗入当前评分。"""
+    if "period" in body:
+        row = periods.find(desk, body["period"])
+        require(row["shop"] == shop, "scope", "经营期不属于本商家")
+        return row["id"]
+    return periods.open_for(desk, shop)["id"]
+
+
+def _select(desk, actor, shop, period, explicit, at):
     if explicit is not None:
         rows = [assess._load(desk, actor, item) for item in explicit]
         require(all(row["shop"] == shop for row in rows), "scope", "重核范围应局限于本商家")
+        require(all(row["period"] == period for row in rows), "scope", "重核范围应局限于单一经营期")
         require(all(row["recorded"] <= at for row in rows), "time", "重核不能早于评价收件")
         return rows
-    rows = desk.rows("SELECT * FROM reviews WHERE shop=? AND recorded<=? ORDER BY id LIMIT 501", shop, at)
+    rows = desk.rows("SELECT * FROM reviews WHERE shop=? AND period=? AND recorded<=? ORDER BY id LIMIT 501",
+                     shop, period, at)
     require(0 < len(rows) <= 500, "limit", "重核范围为空或过大，请指定待重核评价")
     return rows
 
 
-def _proposal(desk, actor, at, shop, subset):
+def _proposal(desk, actor, at, shop, subset, period):
     policy = rules.latest(desk, at)
-    rows = _select(desk, actor, shop, subset, at)
+    rows = _select(desk, actor, shop, period, subset, at)
     updates = []
     for row in rows:
         impact = desk.find("SELECT * FROM effects WHERE review=?", (row["id"],), "计分影响")
@@ -47,24 +58,26 @@ def _proposal(desk, actor, at, shop, subset):
         })
     return {
         "policy": policy["revision"], "policy_digest": fingerprint(policy),
-        "shop": shop, "subset": subset, "checks": updates, "cursor": publication.last_event(desk, shop),
+        "shop": shop, "period": period, "subset": subset, "checks": updates,
+        "cursor": publication.last_event(desk, shop, period),
         "weight_change": sum(row["after"] - row["before"] for row in updates),
         "score_change": sum((row["after"] - row["before"]) * row["stars"] for row in updates),
     }
 
 
 def preview(desk, actor, at, body):
-    fields(body, ("shop",), ("reviews",))
+    fields(body, ("shop",), ("reviews", "period"))
     shop = _shop(desk, actor, body["shop"])
+    period = _scope(desk, shop, body)
     ids = keys(body["reviews"], "重核范围", 1) if "reviews" in body else None
-    result = _proposal(desk, actor, at, shop, ids)
+    result = _proposal(desk, actor, at, shop, ids, period)
     return {**result, "digest": fingerprint(result)}
 
 
 def request(desk, actor, at, body):
-    fields(body, ("id", "shop", "expected"), ("reviews",))
+    fields(body, ("id", "shop", "expected"), ("reviews", "period"))
     id_value = key(body["id"], "重核计划")
-    selected = {name: body[name] for name in ("reviews", "shop") if name in body}
+    selected = {name: body[name] for name in ("reviews", "shop", "period") if name in body}
     result = preview(desk, actor, at, selected)
     require(sha(body["expected"], "预检摘要") == result["digest"], "stale", "重核依据已变化")
     before = desk.row("SELECT * FROM reweights WHERE id=?", id_value)
@@ -78,7 +91,7 @@ def request(desk, actor, at, body):
     desk.change("INSERT INTO reweights VALUES (?,?,?,?,?,?,?,NULL,'requested',NULL)",
                 id_value, result["shop"], result["policy"], at, actor.id, encode(result), stamp)
     desk.event(actor, at, "request-reweight", id_value, shop=result["shop"], digest=stamp)
-    return {"id": id_value, "state": "requested", "digest": stamp, "replayed": False}
+    return {"id": id_value, "state": "requested", "period": result["period"], "digest": stamp, "replayed": False}
 
 
 def _load(desk, actor, raw):
@@ -98,7 +111,8 @@ def commit(desk, actor, at, body):
     actor.independent(desk.member(plan["actor"])["organization"])
     previous = json.loads(plan["body"])
     require(fingerprint(previous) == plan["digest"], "integrity", "存档计划内容不符")
-    current = _proposal(desk, actor, at, plan["shop"], previous["subset"])
+    require("period" in previous, "integrity", "重核计划缺少经营期归属")
+    current = _proposal(desk, actor, at, plan["shop"], previous["subset"], previous["period"])
     require(fingerprint(current) == plan["digest"], "stale", "计划生成后评分、证据或规则已变化")
     policy = rules.at_revision(desk, plan["policy"])
     for item in current["checks"]:
@@ -126,7 +140,8 @@ def show(desk, actor, _at, body):
     row = _load(desk, actor, body["id"])
     data = json.loads(row["body"])
     require(fingerprint(data) == row["digest"], "integrity", "重核计划记录被修改")
-    return {**{name: row[name] for name in ("id", "actor", "requested", "completed", "state", "digest")}, "plan": data}
+    return {**{name: row[name] for name in ("id", "actor", "requested", "completed", "state", "digest")},
+            "period": data["period"], "plan": data}
 
 
 def page(desk, actor, _at, body):

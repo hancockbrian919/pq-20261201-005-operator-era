@@ -2,18 +2,20 @@
 import json
 from collections import Counter
 
-from . import assess, effects, publication, rules
+from . import assess, effects, periods, publication, rules
 from .contract import choice, fields, fingerprint, key, keys, number, require
 
 
-def _review_rows(desk, actor, at, shop, body):
+def _review_rows(desk, actor, at, shop, period, body):
     if "reviews" in body:
         requested = keys(body["reviews"], "回归评价", 1, 300)
         rows = [assess._load(desk, actor, name) for name in requested]
         require(all(row["shop"] == shop for row in rows), "scope", "回归对象超出指定商家")
+        require(all(row["period"] == period for row in rows), "scope", "回归对象超出指定经营期")
         require(all(row["recorded"] <= at for row in rows), "time", "回归对象尚未收到")
         return rows
-    rows = desk.rows("SELECT * FROM reviews WHERE shop=? AND recorded<=? ORDER BY id LIMIT 301", shop, at)
+    rows = desk.rows("SELECT * FROM reviews WHERE shop=? AND period=? AND recorded<=? ORDER BY id LIMIT 301",
+                     shop, period, at)
     require(0 < len(rows) <= 300, "limit", "请选择有界、有已收评价的回归范围")
     return rows
 
@@ -84,19 +86,22 @@ def _aggregate(comparisons):
 
 
 def shadow(desk, actor, at, body):
-    fields(body, ("shop", "candidate"), ("reviews", "reference"))
+    fields(body, ("shop", "candidate"), ("reviews", "reference", "period"))
     shop = desk.shop(body["shop"])["id"]
     actor.scope(shop)
+    period = periods.find(desk, body["period"])["id"] if "period" in body else periods.open_for(desk, shop)["id"]
+    require(periods.find(desk, period)["shop"] == shop, "scope", "经营期不属于本商家")
     policy = rules.latest(desk, at)
     reference = rules.at_revision(desk, number(body["reference"], "旧规则", 1)) if "reference" in body else policy
     candidate = rules.normalize(body["candidate"])
     require(candidate["unverified_weight"] <= candidate["proof_weight"], "policy", "候选权重设置不合规")
     require(candidate["revision"] > reference["revision"], "policy", "候选规则必须晚于参考规则")
-    rows = _review_rows(desk, actor, at, shop, body)
+    rows = _review_rows(desk, actor, at, shop, period, body)
     compared = [_comparison(desk, row, at, reference, candidate) for row in rows]
     return {
-        "shop": shop, "reference_digest": fingerprint(reference), "candidate_digest": fingerprint(candidate),
-        "score_cursor": publication.last_event(desk, shop), "evaluated": len(rows),
+        "shop": shop, "period": period,
+        "reference_digest": fingerprint(reference), "candidate_digest": fingerprint(candidate),
+        "score_cursor": publication.last_event(desk, shop, period), "evaluated": len(rows),
         "weighted_difference": sum((result["projected_weight"] - result["current_weight"]) * row["stars"]
                                    for result, row in zip(compared, rows)),
         "summary": _aggregate(compared), "items": compared,
@@ -109,15 +114,15 @@ def compare_published(desk, actor, _at, body):
     actor.scope(shop)
     first = publication._get(desk, actor, body["first"])
     last = publication._get(desk, actor, body["last"])
-    require(first["shop"] == last["shop"] == shop and first["cursor"] < last["cursor"],
-            "scope", "两版发布件必须是商家不同时间的记录")
+    require(first["shop"] == last["shop"] == shop and first["period"] == last["period"]
+            and first["cursor"] < last["cursor"], "scope", "两版发布件必须是同一经营期不同时间的记录")
     group = body.get("class")
     if group is not None:
         choice(group, ("appeal", "case", "verification", "other"), "更正类别")
     cursor = number(body.get("after", first["cursor"]), "游标", first["cursor"], last["cursor"])
     limit = number(body.get("limit", 30), "页长", 1, 100)
-    current = effects.projection(desk, shop, last["cursor"])
-    prior = effects.projection(desk, shop, first["cursor"])
+    current = effects.projection(desk, shop, last["period"], last["cursor"])
+    prior = effects.projection(desk, shop, first["period"], first["cursor"])
     events = desk.rows("""
         WITH grouped AS (
             SELECT e.*,
@@ -127,13 +132,13 @@ def compare_published(desk, actor, _at, body):
                 WHEN e.reason='case-excluded' THEN 'case'
                 WHEN e.reason IN ('purchase-verified','purchase-unverified') THEN 'verification'
                 ELSE 'other' END AS category
-            FROM score_events e WHERE shop=? AND seq>? AND seq<=?
+            FROM score_events e WHERE shop=? AND period=? AND seq>? AND seq<=?
         )
         SELECT seq,review,reason,category,before_weight,after_weight,version
         FROM grouped WHERE (? IS NULL OR category=?) ORDER BY seq LIMIT ?
-    """, shop, cursor, last["cursor"], group, group, limit+1)
+    """, shop, last["period"], cursor, last["cursor"], group, group, limit+1)
     items = events[:limit]
-    return {"shop": shop, "first": first["digest"], "last": last["digest"],
+    return {"shop": shop, "period": last["period"], "first": first["digest"], "last": last["digest"],
             "score_before": prior["rating"], "score_after": current["rating"], "items": items,
             "next": items[-1]["seq"] if len(events)>limit else None}
 

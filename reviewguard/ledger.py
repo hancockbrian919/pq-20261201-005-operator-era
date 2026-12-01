@@ -18,11 +18,19 @@ CREATE TABLE members (
 CREATE TABLE shops (
     id TEXT PRIMARY KEY, organization TEXT NOT NULL, name TEXT NOT NULL
 );
+CREATE TABLE shop_periods (
+    id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id), sequence INTEGER NOT NULL,
+    operator TEXT NOT NULL, starts INTEGER NOT NULL, ends INTEGER, basis TEXT NOT NULL,
+    confirmed_by TEXT NOT NULL REFERENCES members(id), confirmed INTEGER NOT NULL,
+    digest TEXT NOT NULL, UNIQUE(shop,sequence), UNIQUE(shop,starts)
+);
+CREATE UNIQUE INDEX period_open ON shop_periods(shop) WHERE ends IS NULL;
 CREATE TABLE policies (revision INTEGER PRIMARY KEY, body TEXT NOT NULL, installed INTEGER NOT NULL);
 CREATE TABLE deliveries (
     id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id), customer TEXT NOT NULL,
     service TEXT NOT NULL, completed INTEGER NOT NULL, recorded INTEGER NOT NULL,
-    source TEXT NOT NULL REFERENCES members(id), state TEXT NOT NULL
+    source TEXT NOT NULL REFERENCES members(id), state TEXT NOT NULL,
+    period TEXT NOT NULL REFERENCES shop_periods(id)
 );
 CREATE TABLE delivery_corrections (
     id TEXT PRIMARY KEY, delivery TEXT NOT NULL REFERENCES deliveries(id),
@@ -33,9 +41,18 @@ CREATE TABLE reviews (
     id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id), delivery TEXT UNIQUE REFERENCES deliveries(id),
     customer TEXT NOT NULL, service TEXT NOT NULL, stars INTEGER NOT NULL,
     comment TEXT NOT NULL, observed INTEGER NOT NULL, recorded INTEGER NOT NULL,
-    origin TEXT NOT NULL REFERENCES members(id), fingerprint TEXT NOT NULL
+    origin TEXT NOT NULL REFERENCES members(id), fingerprint TEXT NOT NULL,
+    period TEXT REFERENCES shop_periods(id),
+    period_state TEXT NOT NULL CHECK(period_state IN ('confirmed','deferred')),
+    CHECK((period IS NULL) = (period_state='deferred'))
 );
 CREATE INDEX reviews_by_shop ON reviews(shop,observed,id);
+CREATE TABLE period_attributions (
+    id TEXT PRIMARY KEY, review TEXT NOT NULL UNIQUE REFERENCES reviews(id),
+    period TEXT NOT NULL REFERENCES shop_periods(id), delivery TEXT NOT NULL REFERENCES deliveries(id),
+    basis TEXT NOT NULL, actor TEXT NOT NULL REFERENCES members(id), recorded INTEGER NOT NULL,
+    digest TEXT NOT NULL
+);
 CREATE TABLE assessments (
     id INTEGER PRIMARY KEY, review TEXT NOT NULL REFERENCES reviews(id), policy INTEGER NOT NULL REFERENCES policies(revision),
     checked INTEGER NOT NULL, evidence TEXT NOT NULL, digest TEXT NOT NULL
@@ -44,7 +61,8 @@ CREATE INDEX assessments_by_review ON assessments(review,id);
 CREATE TABLE cases (
     id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id), opened INTEGER NOT NULL,
     opened_by TEXT NOT NULL REFERENCES members(id), purpose TEXT NOT NULL, status TEXT NOT NULL,
-    policy INTEGER NOT NULL REFERENCES policies(revision), closed INTEGER
+    policy INTEGER NOT NULL REFERENCES policies(revision), closed INTEGER,
+    period TEXT NOT NULL REFERENCES shop_periods(id)
 );
 CREATE TABLE case_reviews (
     case_id TEXT NOT NULL REFERENCES cases(id), review TEXT NOT NULL REFERENCES reviews(id),
@@ -77,15 +95,18 @@ CREATE TABLE score_events (
     seq INTEGER PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id), review TEXT NOT NULL REFERENCES reviews(id),
     before_weight INTEGER NOT NULL, after_weight INTEGER NOT NULL, stars INTEGER NOT NULL,
     reason TEXT NOT NULL, recorded INTEGER NOT NULL, version INTEGER NOT NULL,
+    period TEXT NOT NULL REFERENCES shop_periods(id),
     policy INTEGER NOT NULL REFERENCES policies(revision), UNIQUE(review,version)
 );
 CREATE INDEX score_events_by_shop ON score_events(shop,seq);
+CREATE INDEX score_events_by_period ON score_events(shop,period,seq);
 CREATE INDEX score_events_by_review ON score_events(review,seq);
 CREATE TABLE releases (
     id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id), prior TEXT,
-    cursor INTEGER NOT NULL, recorded INTEGER NOT NULL, digest TEXT UNIQUE NOT NULL, body TEXT NOT NULL
+    cursor INTEGER NOT NULL, recorded INTEGER NOT NULL, digest TEXT UNIQUE NOT NULL, body TEXT NOT NULL,
+    period TEXT NOT NULL REFERENCES shop_periods(id)
 );
-CREATE INDEX releases_by_shop ON releases(shop,cursor,recorded);
+CREATE INDEX releases_by_shop ON releases(shop,period,cursor,recorded);
 CREATE TABLE batches (id TEXT PRIMARY KEY, actor TEXT NOT NULL, digest TEXT NOT NULL, result TEXT NOT NULL);
 CREATE TABLE source_streams (
     id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES members(id), shop TEXT REFERENCES shops(id),
@@ -120,7 +141,8 @@ CREATE INDEX reweight_shop ON reweights(shop,id);
 CREATE TABLE notices (
     id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id), release TEXT NOT NULL REFERENCES releases(id),
     old_release TEXT REFERENCES releases(id), made INTEGER NOT NULL, actor TEXT NOT NULL REFERENCES members(id),
-    digest TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(shop,release)
+    period TEXT NOT NULL REFERENCES shop_periods(id), digest TEXT NOT NULL, body TEXT NOT NULL,
+    UNIQUE(shop,release)
 );
 CREATE TABLE acknowledgments (
     notice TEXT NOT NULL REFERENCES notices(id), recipient TEXT NOT NULL REFERENCES members(id),
@@ -129,7 +151,7 @@ CREATE TABLE acknowledgments (
 CREATE TABLE journal (
     seq INTEGER PRIMARY KEY, prior TEXT NOT NULL, record TEXT NOT NULL, digest TEXT NOT NULL
 );
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 """
 
 
@@ -176,7 +198,7 @@ class Desk:
         try:
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA journal_mode=WAL")
-            require(self.scalar("PRAGMA user_version") == 1, "storage", "审查库版本不受支持")
+            require(self.scalar("PRAGMA user_version") == 2, "storage", "审查库版本不受支持")
         except BaseException:
             self.db.close()
             raise
@@ -245,10 +267,12 @@ def add_member(desk, actor, at, body):
     shop = body.get("shop")
     require(not desk.scalar("SELECT 1 FROM members WHERE id=?", id_value), "duplicate", "经办编号已用")
     if shop is not None:
-        shop_row = desk.shop(shop)
+        desk.shop(shop)
         actor.scope(shop)
         if role == "seller":
-            require(shop_row["organization"] == organization, "scope", "商家经办组织与商家不匹配")
+            operators = {row["operator"] for row in desk.rows(
+                "SELECT operator FROM shop_periods WHERE shop=?", shop)}
+            require(organization in operators, "scope", "商家经办组织不属于该商家任何经营期")
     else:
         require(actor.shop is None and role != "seller", "scope", "商家经办必须限定商家")
     require(role != "admin" or shop is None, "scope", "管理员属于全局职责")
@@ -270,11 +294,23 @@ def disable_member(desk, actor, at, body):
 def add_shop(desk, actor, at, body):
     from .contract import text
 
-    fields(body, ("id", "organization", "name"))
+    fields(body, ("id", "organization", "name"), ("operator",))
     id_value = key(body["id"], "商家编号")
     org = key(body["organization"], "商家组织")
+    operator = key(body["operator"], "当前经营组织") if "operator" in body else org
     name = text(body["name"], "商家名称", 120)
     require(not desk.scalar("SELECT 1 FROM shops WHERE id=?", id_value), "duplicate", "商家编号已用")
+    require(not desk.scalar("SELECT 1 FROM shop_periods WHERE id=?", f"p1-{id_value}"[:64]),
+            "duplicate", "商家编号已用")
     desk.change("INSERT INTO shops VALUES (?,?,?)", id_value, org, name)
-    desk.event(actor, at, "add-shop", id_value)
-    return {"id": id_value, "name": name}
+    opening = {
+        "id": f"p1-{id_value}"[:64], "shop": id_value, "sequence": 1, "operator": operator,
+        "starts": 0, "ends": None, "basis": "首次登记经营方",
+    }
+    desk.change("""
+        INSERT INTO shop_periods(id,shop,sequence,operator,starts,ends,basis,confirmed_by,confirmed,digest)
+        VALUES (?,?,?,?,?,?,?,?,?,?)
+    """, opening["id"], id_value, 1, operator, 0, None, opening["basis"], actor.id, at,
+        fingerprint(opening))
+    desk.event(actor, at, "add-shop", id_value, operator=operator, period=opening["id"])
+    return {"id": id_value, "name": name, "period": opening["id"]}

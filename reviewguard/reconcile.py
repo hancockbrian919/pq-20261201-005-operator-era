@@ -39,6 +39,8 @@ def _delivery(desk, review):
     if state != row["state"] or (row["shop"], row["customer"], row["service"]) != (
             review["shop"], review["customer"], review["service"]):
         alerts.append({"kind": "delivery-binding", "id": row["id"]})
+    if review["period"] is not None and review["period"] != row["period"]:
+        alerts.append({"kind": "period-binding", "id": row["id"]})
     return alerts
 
 
@@ -92,7 +94,23 @@ def _appeals(desk, review):
     return issues
 
 
+def _period(desk, review):
+    if review["period"] is None:
+        return []
+    alerts = []
+    if review["delivery"] is not None:
+        delivery = desk.row("SELECT period FROM deliveries WHERE id=?", review["delivery"])
+        if delivery and delivery["period"] != review["period"]:
+            alerts.append({"kind": "period-binding", "id": review["delivery"]})
+    events = desk.rows("SELECT period FROM score_events WHERE review=?", review["id"])
+    if any(event["period"] != review["period"] for event in events):
+        alerts.append({"kind": "period-effect", "review": review["id"]})
+    return alerts
+
+
 def _effect(desk, row):
+    if row["period"] is None:
+        return [] if row["period_state"] == "deferred" else [{"kind": "period-state", "review": row["id"]}]
     applied = desk.row("SELECT * FROM effects WHERE review=?", row["id"])
     expected_exclusion = desk.scalar("""
         SELECT 1 FROM case_reviews r JOIN cases c ON c.id=r.case_id
@@ -102,6 +120,11 @@ def _effect(desk, row):
     """, row["id"])
     if not applied:
         return [{"kind": "effect-missing", "review": row["id"]}]
+    if row["period"] is None:
+        return [{"kind": "period-missing", "review": row["id"]}]
+    events = desk.rows("SELECT period FROM score_events WHERE review=? ORDER BY seq", row["id"])
+    if any(event["period"] != row["period"] for event in events):
+        return [{"kind": "effect-period", "review": row["id"]}]
     if bool(expected_exclusion) != (applied["reason"] == "case-excluded"):
         return [{"kind": "effect-disposition", "review": row["id"]}]
     if applied["reason"] == "case-excluded" and applied["weight"]:
@@ -129,7 +152,12 @@ def inspect(desk, actor, _at, body):
         fields_to_check = ("id", "shop", "delivery", "customer", "service", "stars", "comment", "observed")
         if fingerprint({k: row[k] for k in fields_to_check}) != row["fingerprint"]:
             problems.append({"kind": "review-digest", "review": row["id"]})
-        for check in (_assessment, _delivery, _decisions, _appeals, _effect):
+        if row["period"] is None and row["period_state"] != "deferred":
+            problems.append({"kind": "period-state", "review": row["id"]})
+        if row["period"] is not None and not desk.scalar(
+                "SELECT 1 FROM shop_periods WHERE id=? AND shop=?", row["period"], row["shop"]):
+            problems.append({"kind": "period-owner", "review": row["id"]})
+        for check in (_assessment, _delivery, _period, _decisions, _appeals, _effect):
             try:
                 problems.extend(check(desk, row))
             except (KeyError, ValueError, TypeError) as error:
@@ -144,14 +172,15 @@ def explain(desk, actor, at, body):
     review = assess._load(desk, actor, body["review"])
     assessments = _assessment(desk, review)
     delivery = _delivery(desk, review)
+    periods = _period(desk, review)
     decisions = _decisions(desk, review)
     appeals = _appeals(desk, review)
     effect = _effect(desk, review)
     identifiers = {
         "review": review["id"], "shop": review["shop"], "digest": review["fingerprint"],
         "checked": at, "diagnostics": {
-            "assessments": assessments, "purchase": delivery, "decisions": decisions,
-            "appeals": appeals, "effects": effect,
+            "assessments": assessments, "purchase": delivery, "periods": periods,
+            "decisions": decisions, "appeals": appeals, "effects": effect,
         },
     }
     return {**identifiers, "valid": not any(identifiers["diagnostics"].values())}

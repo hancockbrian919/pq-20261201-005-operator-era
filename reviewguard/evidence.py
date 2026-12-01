@@ -1,6 +1,7 @@
 """登记来源独立且适用范围明确的评价资格证据。"""
 import json
 
+from . import periods
 from .contract import choice, encode, fields, fingerprint, key, number, require, sha, text
 
 
@@ -11,6 +12,9 @@ NEGATIVE = ("source-disavowed", "service-mismatch")
 def _candidate(desk, actor, case_id, review_id):
     case = desk.find("SELECT * FROM cases WHERE id=?", (key(case_id, "案件"),), "案件")
     actor.scope(case["shop"])
+    if actor.role == "seller":
+        require(case["period"] in periods.seller_periods(desk, actor, case["shop"]),
+                "permissions", "该案件属于其他经营期")
     review = desk.find("""
         SELECT q.* FROM case_reviews r JOIN reviews q ON q.id=r.review
         WHERE r.case_id=? AND r.review=?
@@ -22,7 +26,7 @@ def submit(desk, actor, at, body):
     fields(body, ("id", "case", "review", "kind", "observed", "review_digest", "note"))
     id_value = key(body["id"], "证据")
     case, review = _candidate(desk, actor, body["case"], body["review"])
-    actor.independent(desk.shop(case["shop"])["organization"])
+    periods.require_period_independent(desk, actor, case["shop"], case["period"])
     actor.independent(desk.member(case["opened_by"])["organization"])
     kind = choice(body["kind"], KINDS, "来源核验结论")
     observed = number(body["observed"], "核验时刻", review["observed"], at)
@@ -80,6 +84,9 @@ def authorize_exclusion(desk, actor, case, review, at, evidence):
     accepted = [item for item in snapshot if item["digest"] == evidence and item["kind"] in NEGATIVE]
     require(len(accepted) == 1 and accepted[0]["organization"] != actor.organization,
             "evidence", "排除需要独立且仍有效的来源不合格证据")
+    case_period = desk.row("SELECT period FROM cases WHERE id=?", case)
+    require(accepted[0]["organization"] != periods.find(desk, case_period["period"])["operator"],
+            "evidence", "排除证据须独立于该经营期的经营组织")
     require(not any(item["kind"] == "source-confirmed" for item in snapshot),
             "evidence", "仍有未收口的相反来源证据")
 

@@ -1,8 +1,22 @@
 """按经办范围提供复核任务、评分变动及履约证据的解释。"""
 import json
 
-from . import assess, cases, publication, rules
+from . import assess, cases, periods, publication, rules
 from .contract import choice, fields, fingerprint, key, number, require
+
+
+def _period(desk, body, shop, at, actor=None):
+    if "period" in body:
+        row = periods.find(desk, body["period"])
+        require(row["shop"] == shop, "scope", "经营期不属于本商家")
+        if actor is not None and actor.role == "seller":
+            periods.seller_period(desk, actor, shop, row["id"])
+        return row["id"]
+    if actor is not None and actor.role == "seller":
+        rows = periods.seller_periods(desk, actor, shop)
+        require(len(rows) == 1, "scope", "该商家有多个经营期，需要指明所办理的经营期")
+        return next(iter(rows))
+    return periods.open_for(desk, shop)["id"]
 
 
 def _case_state(desk, target):
@@ -13,9 +27,10 @@ def _case_state(desk, target):
 
 
 def review_queue(desk, actor, at, body):
-    fields(body, ("shop",), ("state", "after", "limit"))
+    fields(body, ("shop",), ("state", "after", "limit", "period"))
     shop = desk.shop(body["shop"])["id"]
     actor.scope(shop)
+    period = _period(desk, body, shop, at, actor)
     state = body.get("state")
     if state is not None:
         choice(state, ("unreviewed", "open", "excluded", "closed", "clear"), "处置状态")
@@ -25,9 +40,9 @@ def review_queue(desk, actor, at, body):
     records = []
     while True:
         rows = desk.rows("""
-            SELECT q.*,e.reason,e.weight FROM reviews q JOIN effects e ON q.id=e.review
-            WHERE q.shop=? AND q.id>? AND q.recorded<=? ORDER BY q.id LIMIT 100
-        """, shop, after, at)
+            SELECT q.*,e.reason,e.weight FROM reviews q LEFT JOIN effects e ON q.id=e.review
+            WHERE q.shop=? AND q.period=? AND q.id>? AND q.recorded<=? ORDER BY q.id LIMIT 100
+        """, shop, period, after, at)
         for row in rows:
             progress = _case_state(desk, row["id"])
             current = assess.evaluate(desk, row, rule, at)
@@ -43,12 +58,12 @@ def review_queue(desk, actor, at, body):
                 records.append({
                     "review": row["id"], "state": marker, "policy": rule["revision"],
                     "purchase": current["purchase"], "signals": current["signals"],
-                    "weight": row["weight"], "case": progress["case_id"] if progress else None,
+                    "weight": row["weight"] or 0, "case": progress["case_id"] if progress else None,
                 })
             if len(records) > limit:
-                return {"shop": shop, "items": records[:limit], "next": records[limit-1]["review"]}
+                return {"shop": shop, "period": period, "items": records[:limit], "next": records[limit-1]["review"]}
         if len(rows) < 100:
-            return {"shop": shop, "items": records, "next": None}
+            return {"shop": shop, "period": period, "items": records, "next": None}
         after = rows[-1]["id"]
 
 
@@ -69,8 +84,12 @@ def delivery_history(desk, actor, _at, body):
         for item in result[:limit]
     ]
     review = desk.scalar("SELECT id FROM reviews WHERE delivery=?", target)
-    return {"delivery": target, "shop": row["shop"], "state": row["state"], "review": review,
-            "corrections": corrections, "next": corrections[-1]["id"] if len(result)>limit else None}
+    if review is None:
+        linked = desk.scalar("SELECT review FROM period_attributions WHERE delivery=?", target)
+        review = linked
+    return {"delivery": target, "shop": row["shop"], "period": row["period"], "state": row["state"],
+            "review": review, "corrections": corrections,
+            "next": corrections[-1]["id"] if len(result)>limit else None}
 
 
 def proof_comparison(desk, actor, at, body):
@@ -83,11 +102,12 @@ def proof_comparison(desk, actor, at, body):
         current = assess.evaluate(desk, row, rule, at)
         digest = fingerprint(current)
         checks.append({
-            "review": row["id"], "captured": item["digest"], "current": digest,
+            "review": row["id"], "period": row["period"], "captured": item["digest"], "current": digest,
             "changed": item["digest"] != digest, "purchase": current["purchase"],
             "still_requires_review": current["requires_review"],
         })
-    return {"case": case["id"], "status": case["status"], "current_policy": rule["revision"],
+    return {"case": case["id"], "period": case["period"], "status": case["status"],
+            "current_policy": rule["revision"],
             "checks": checks, "requires_refresh": case["status"] == "open"
             and (case["policy"] != rule["revision"] or any(c["changed"] for c in checks))}
 
@@ -98,7 +118,7 @@ def score_trace(desk, actor, _at, body):
     limit = number(body.get("limit", 30), "页长", 1, 100)
     after = number(body.get("after", 0), "游标")
     row = desk.row("SELECT version,weight,reason FROM effects WHERE review=?", review["id"])
-    current = publication.head(desk, review["shop"])
+    current = publication.head(desk, review["shop"], review["period"]) if review["period"] else None
     items = desk.rows("""
         SELECT seq,recorded,version,before_weight,after_weight,reason
         FROM score_events WHERE review=? AND seq>? ORDER BY seq LIMIT ?
@@ -109,7 +129,8 @@ def score_trace(desk, actor, _at, body):
          "in_latest_publication": change["seq"] <= through}
         for change in items[:limit]
     ]
-    return {"review": review["id"], "shop": review["shop"], "current": row, "items": displayed,
+    return {"review": review["id"], "shop": review["shop"], "period": review["period"],
+            "current": row, "items": displayed,
             "next": displayed[-1]["seq"] if len(items) > limit else None}
 
 
